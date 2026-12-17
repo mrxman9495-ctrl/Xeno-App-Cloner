@@ -11,5 +11,6 @@
         <provider android:name=".SimpleFileProvider" android:authorities="com.xeno.appcloner.fileprovider"
             android:exported="false" android:grantUriPermissions="true">
         </provider>
+            <receiver android:name=".CloneInstallReceiver" android:exported="false"/>
     </application>
 </manifest>

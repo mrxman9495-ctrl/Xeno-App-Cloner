@@ -147,6 +147,75 @@ object CloneEngine {
     }
 
     /**
+     * Split-mode clone (v1.2): rewrite base + every split APK separately and
+     * install them as one PackageInstaller session / pm install-multiple.
+     * This preserves split resources.arsc, density/language resources, native
+     * libs and feature dex exactly as the original — the merged single-APK
+     * mode can crash big apps (e.g. Muse) with missing resources.
+     * All APKs are signed with the same on-device key.
+     */
+    fun makeCloneApkSet(ctx: Context, baseApk: File, splitApks: List<File>, oldPkg: String, newPkg: String,
+                        outDir: File, progress: (String) -> Unit): List<File> {
+        outDir.mkdirs()
+        val all = listOf(baseApk) + splitApks
+        val total = all.sumOf { it.length() }
+        val free = outDir.usableSpace
+        if (free < total * 2 + 50L * 1024 * 1024)
+            throw IllegalStateException("Phone-এ জায়গা কম। প্রায় ${total * 2 / 1048576}MB খালি জায়গা লাগবে।")
+        val results = mutableListOf<File>()
+        for ((index, src) in all.withIndex()) {
+            val outName = if (index == 0) "base-clone.apk" else "split${index}-clone.apk"
+            val out = File(outDir, outName)
+            val unsigned = File(outDir, "$outName.unsigned.tmp")
+            progress("Split ${index + 1}/${all.size} বানানো হচ্ছে…")
+            val writer = StreamingZipWriter(unsigned)
+            try {
+                ZipFile(src).use { zip ->
+                    val en = zip.entries()
+                    while (en.hasMoreElements()) {
+                        val e = en.nextElement()
+                        if (e.isDirectory) continue
+                        val upper = e.name.uppercase()
+                        if (upper.startsWith("META-INF/") && (upper.endsWith(".SF") || upper.endsWith(".RSA") ||
+                                upper.endsWith(".DSA") || upper.endsWith(".EC") || upper.endsWith(".MF"))) continue
+                        var bytes = zip.getInputStream(e).readBytes()
+                        bytes = when (e.name) {
+                            // keep split attrs: this stays a real split set
+                            "AndroidManifest.xml" -> patchManifest(bytes, oldPkg, newPkg, stripSplit = false)
+                            "resources.arsc" -> smartReplace(patchArsc(bytes, oldPkg, newPkg), oldPkg, newPkg)
+                            else -> if (shouldReplaceEntry(e.name, bytes.size.toLong()))
+                                smartReplace(bytes, oldPkg, newPkg) else bytes
+                        }
+                        val stored = e.method == java.util.zip.ZipEntry.STORED ||
+                            e.name.endsWith(".so") || e.name == "resources.arsc"
+                        writer.add(e.name, bytes, stored, e.time)
+                    }
+                }
+                writer.finish()
+                signV2File(ctx, unsigned, out)
+                ZipFile(out).use { z ->
+                    require(z.getEntry("AndroidManifest.xml") != null) { "Split verify fail: $outName" }
+                }
+                results.add(out)
+            } finally {
+                try { writer.closeQuietly() } catch (e: Exception) {}
+                unsigned.delete()
+            }
+        }
+        progress("Split clone তৈরি (${results.size}টা APK)")
+        return results
+    }
+
+    private fun shouldReplaceEntry(name: String, size: Long): Boolean {
+        val n = name.lowercase()
+        if (n.endsWith(".dex") || n.endsWith(".so") || n == "resources.arsc") return true
+        if (size > 24L * 1024 * 1024) return false
+        val skip = listOf(".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mp3", ".ogg", ".wav",
+            ".ttf", ".otf", ".woff", ".woff2", ".zip", ".gz", ".xz", ".7z", ".pdf")
+        return skip.none { n.endsWith(it) }
+    }
+
+    /**
      * Same-length package rename inside raw bytes (dex, .so, assets, arsc).
      * Replaces oldPkg only where it is a package/authority/permission reference:
      * followed by end, '.', ':', ';', '/' or '"' with a lowercase next segment.
@@ -532,7 +601,7 @@ object CloneEngine {
         return out.toByteArray()
     }
 
-    private fun patchManifest(data: ByteArray, oldPkg: String, newPkg: String): ByteArray {
+    private fun patchManifest(data: ByteArray, oldPkg: String, newPkg: String, stripSplit: Boolean = true): ByteArray {
         val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
         val fileHeaderSize = buf.getShort(2).toInt() and 0xffff
         var pos = fileHeaderSize
@@ -581,7 +650,7 @@ object CloneEngine {
                         elem == "manifest" && attr == "package" -> newValue = newPkg
                         // Strip split requirements: splits are merged into one APK,
                         // otherwise install fails with "missing split".
-                        attr in setOf("isSplitRequired", "requiredSplitTypes", "splitTypes") -> newValue = ""
+                        stripSplit && attr in setOf("isSplitRequired", "requiredSplitTypes", "splitTypes") -> newValue = ""
                         attr == "sharedUserId" -> newValue = newPkg
                         elem == "application" && attr == "label" && !value.startsWith("@") && value.isNotEmpty() ->
                             newValue = "$value 2"

@@ -1,4 +1,4 @@
-# XENO App Cloner v1.1
+# XENO App Cloner v1.2
 By XENO Technology. Separate logo: gold + cyan overlapping app squares with X.
 
 ## Features
@@ -57,3 +57,19 @@ Package: com.xeno.appcloner, minSdk 26, targetSdk 34, versionCode 1 / 1.0
   clone should install, but login/push may fail signature checks; Dual App /
   Work Profile is the reliable path for a second Muse account.
 - versionCode 2 / 1.1, Galaxy A07 Android 17 target.
+
+## v1.2 update (split clone + root mode + crash guidance)
+- Split-mode clone: base + every split rewritten separately (package,
+  authorities, permissions, meta-data renamed; split attrs kept) and
+  installed as one PackageInstaller session. Preserves split resources.arsc,
+  density/language resources, native libs, feature dex — fixes merged-clone
+  crashes on big split apps like Muse.
+- Optional Root Mode (default OFF, confirmation dialog): detects
+  KernelSU/Magisk/APatch + su, requests grant, installs clones via
+  `pm install-multiple`, reads/copies split APKs via root, clears clone
+  data, grants clone permissions, force-stop + launch. Temporary
+  jailbreak root lost on restart (warned in-app). Never copies private data.
+- Crash guidance in-app: split mode first, clear data/permissions, then
+  signature-check explanation + Samsung Secure Folder steps (A07) /
+  Work Profile as the reliable second-account path for Muse.
+- versionCode 3 / 1.2.

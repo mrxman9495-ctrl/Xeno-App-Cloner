@@ -1,12 +1,14 @@
 package com.xeno.appcloner
 
 import android.app.Activity
+import android.app.PendingIntent
 import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
@@ -62,6 +64,10 @@ class MainActivity : Activity() {
     private var shownApps: List<AppItem> = emptyList()
     private lateinit var adapter: AppAdapter
     private lateinit var statusText: TextView
+    private lateinit var rootBtn: Button
+    private var rootMode: Boolean
+        get() = getSharedPreferences("xeno", MODE_PRIVATE).getBoolean("root_mode", false)
+        set(v) { getSharedPreferences("xeno", MODE_PRIVATE).edit().putBoolean("root_mode", v).apply() }
     private val iconCache = mutableMapOf<String, Drawable>()
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -98,7 +104,7 @@ class MainActivity : Activity() {
         val titles = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0)
             addView(tv("XENO App Cloner", 23f, Color.WHITE, true))
-            addView(tv("v1.1 • একই app দুইবার • বড় split app clone", 13f, cyan))
+            addView(tv("v1.2 • Split clone • Root Mode (optional)", 13f, cyan))
         }
         header.addView(logo); header.addView(titles)
         root.addView(header)
@@ -136,6 +142,13 @@ class MainActivity : Activity() {
         }
         infoRow.addView(infoBtn); infoRow.addView(sysBtn)
         root.addView(infoRow)
+        rootBtn = actionButton("", card).apply {
+            setTextColor(gold)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)).apply { topMargin = dp(8) }
+            setOnClickListener { toggleRootMode() }
+        }
+        root.addView(rootBtn)
+        updateRootButton()
 
         val search = EditText(this).apply {
             hint = "App খুঁজো… (নাম বা package)"
@@ -247,7 +260,18 @@ class MainActivity : Activity() {
         fun addBtn(text: String, bg: Int, action: () -> Unit) {
             content.addView(actionButton(text, bg).apply { setOnClickListener { dialog.dismiss(); action() } })
         }
-        addBtn("Clone APK বানাও (আলাদা account চলবে)", gold) { confirmClone(app) }
+        if (app.splits > 0) addBtn("Split Clone বানাও (Muse/বড় app — সেরা)", gold) { confirmClone(app, splitMode = true) }
+        addBtn("Clone APK বানাও (এক file, আলাদা account)", if (app.splits > 0) cyan else gold) { confirmClone(app, splitMode = false) }
+        addBtn("Clone crash / বের করে দিলে কী করবো?", card) { showCrashGuide(app) }
+        (content.getChildAt(content.childCount - 1) as Button).setTextColor(gold)
+        if (rootMode) {
+            addBtn("Root: Clone data clear করো", card) { rootClearClone(app) }
+            (content.getChildAt(content.childCount - 1) as Button).setTextColor(cyan)
+            addBtn("Root: Clone-কে সব permission দাও", card) { rootGrantClone(app) }
+            (content.getChildAt(content.childCount - 1) as Button).setTextColor(cyan)
+            addBtn("Root: Clone force stop + খোলো", card) { rootRestartClone(app) }
+            (content.getChildAt(content.childCount - 1) as Button).setTextColor(cyan)
+        }
         addBtn("APK Backup / Extract করো", cyan) { extractApk(app) }
         addBtn("Clone Shortcut বানাও (home screen)", card, ) { makeShortcut(app) }
         // fix text color for dark button
@@ -334,13 +358,16 @@ class MainActivity : Activity() {
             .setNegativeButton("বন্ধ", null).show()
     }
 
-    private fun confirmClone(app: AppItem) {
+    private fun confirmClone(app: AppItem, splitMode: Boolean = false) {
         val newPkg = clonePackageName(app.pkg)
         val warn = StringBuilder()
         knownProblem(app)?.let { warn.append("⚠ $it\n\n") }
         firebaseWarning(app)?.let { warn.append("⚠ $it\n\n") }
         if (app.sizeBytes > 150L * 1024 * 1024) warn.append("বড় app (${fmtSize(app.sizeBytes)}) — clone হতে কয়েক মিনিট লাগতে পারে, phone-এ প্রায় ${fmtSize(app.sizeBytes * 2)} খালি জায়গা রাখো।\n\n")
-        warn.append("Clone package: $newPkg\n\n")
+        warn.append("Clone package: $newPkg\n")
+        warn.append(if (splitMode) "Mode: Split clone — base + সব split আলাদা APK হিসেবে install হবে, resources/native lib ঠিক থাকবে (Muse-এর মতো app-এর জন্য সেরা)।\n\n"
+                    else "Mode: এক file-এ merge করা clone। বড় split app crash করলে Split Clone ব্যবহার করো।\n\n")
+        if (rootMode) warn.append("Root Mode ON: install root দিয়ে হবে (pm install-multiple), unknown-sources prompt লাগবে না।\n\n")
         warn.append("✓ আলাদা data, আলাদা account login করা যাবে\n")
         warn.append("✓ আসল app-এর কোনো ক্ষতি হবে না\n")
         if (app.splits > 0) warn.append("✓ ${app.splits}টা split APK merge করে দেওয়া হবে\n")
@@ -349,7 +376,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("${app.label} Clone")
             .setMessage(warn.toString())
-            .setPositiveButton("Clone বানাও") { _, _ -> buildClone(app, newPkg) }
+            .setPositiveButton("Clone বানাও") { _, _ -> if (splitMode) buildCloneSplit(app, newPkg) else buildClone(app, newPkg) }
             .setNegativeButton("বাতিল", null)
             .show()
     }
@@ -481,6 +508,195 @@ class MainActivity : Activity() {
             .build()
         sm.requestPinShortcut(info, null)
         toast("Shortcut home screen-এ যোগ করো। মনে রেখো: shortcut-এ একই account/data থাকবে — আলাদা account-এর জন্য Clone APK বা Dual App লাগবে।")
+    }
+
+    // ---------- split clone + installer ----------
+    private fun buildCloneSplit(app: AppItem, newPkg: String) {
+        val progressText = tv("শুরু হচ্ছে…", 15f, Color.WHITE)
+        val bar = ProgressBar(this).apply { isIndeterminate = true }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(18), dp(22), dp(18))
+            addView(tv("${app.label} Split Clone বানানো হচ্ছে", 17f, Color.WHITE, true))
+            addView(bar); addView(progressText)
+        }
+        val dialog = AlertDialog.Builder(this).setView(box).setCancelable(false).create()
+        dialog.show(); dialog.window?.setBackgroundDrawable(rounded(navy, 20, cyan))
+        thread {
+            try {
+                // Root can read APK paths directly if normal paths fail
+                var base = File(app.info.sourceDir)
+                var splits = app.info.splitSourceDirs?.map { File(it) } ?: emptyList()
+                if (rootMode && (!base.canRead() || splits.any { !it.canRead() })) {
+                    val paths = RootManager.apkPaths(app.pkg)
+                    if (paths.isNotEmpty()) {
+                        val dir = File(getExternalFilesDir(null), "RootApks/${app.pkg}").apply { mkdirs() }
+                        val copied = paths.mapIndexed { i, path ->
+                            val dest = File(dir, "part$i.apk")
+                            if (RootManager.copyApkViaRoot(path, dest)) dest else File(path)
+                        }
+                        base = copied.first(); splits = copied.drop(1)
+                    }
+                }
+                val outDir = File(getExternalFilesDir(null), "Clones/${app.pkg}-split").apply { mkdirs() }
+                val apks = CloneEngine.makeCloneApkSet(this, base, splits, app.pkg, newPkg, outDir) { msg ->
+                    runOnUiThread { progressText.text = msg }
+                }
+                runOnUiThread {
+                    dialog.dismiss()
+                    AlertDialog.Builder(this)
+                        .setTitle("Split Clone তৈরি ✓")
+                        .setMessage("${app.label} 2 — ${apks.size}টা APK তৈরি।\n\nএখন install করবে?" +
+                            if (rootMode) "\n(Root দিয়ে install হবে)" else "")
+                        .setPositiveButton("Install করো") { _, _ -> installCloneSet(apks) }
+                        .setNegativeButton("পরে", null)
+                        .show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    dialog.dismiss()
+                    AlertDialog.Builder(this)
+                        .setTitle("Split Clone হয়নি")
+                        .setMessage("কারণ: ${e.message}\n\nSecure Folder / Work Profile দিয়ে চেষ্টা করো — ওখানে Muse-ও দ্বিতীয়বার চলে।")
+                        .setPositiveButton("Crash Guide") { _, _ -> showCrashGuide(app) }
+                        .setNegativeButton("ঠিক আছে", null)
+                        .show()
+                }
+            }
+        }
+    }
+
+    private fun installCloneSet(apks: List<File>) {
+        if (rootMode) {
+            toast("Root দিয়ে install হচ্ছে…")
+            thread {
+                val (ok, out) = RootManager.installApks(apks)
+                runOnUiThread {
+                    if (ok) toast("Clone install হয়ে গেছে ✓ Home screen-এ দেখো")
+                    else AlertDialog.Builder(this).setTitle("Root install হয়নি")
+                        .setMessage("$out\n\nসাধারণ install দিয়ে চেষ্টা করবো?")
+                        .setPositiveButton("সাধারণ install") { _, _ -> installViaSession(apks) }
+                        .setNegativeButton("বাতিল", null).show()
+                }
+            }
+        } else installViaSession(apks)
+    }
+
+    private fun installViaSession(apks: List<File>) {
+        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+            toast("আগে XENO App Cloner-কে install permission দাও")
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+            return
+        }
+        try {
+            val installer = packageManager.packageInstaller
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+            val sessionId = installer.createSession(params)
+            installer.openSession(sessionId).use { session ->
+                for ((i, apk) in apks.withIndex()) {
+                    session.openWrite("clone$i.apk", 0, apk.length()).use { out ->
+                        apk.inputStream().use { it.copyTo(out) }
+                        session.fsync(out)
+                    }
+                }
+                val intent = Intent(this, CloneInstallReceiver::class.java)
+                val pending = PendingIntent.getBroadcast(
+                    this, sessionId, intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+                session.commit(pending.intentSender)
+            }
+            toast("Install শুরু হয়েছে…")
+        } catch (e: Exception) {
+            toast("Install শুরু হয়নি: ${e.message}")
+        }
+    }
+
+    // ---------- crash guidance ----------
+    private fun showCrashGuide(app: AppItem) {
+        val msg = "Clone খুললেই বের করে দিলে / crash করলে:\n\n" +
+            "1) Split Clone বানাও — এক-file merge clone-এ split resources (density/language/native lib) ভাঙতে পারে, Muse-এর মতো বড় app এতে crash করে। Split mode-এ সব ঠিক থাকে।\n\n" +
+            "2) Clone-এর data clear করে আবার খোলো (Root Mode থাকলে এখান থেকেই করা যায়), সব permission Allow দাও।\n\n" +
+            "3) তবু বের করে দিলে বুঝবে app signature check করছে (clone-এর sign আসল app-এর মতো না)। Muse / banking / Netflix জাতীয় app এটা করে — repackaging দিয়ে এটা ঠিক করা যায় না, login-ও আটকাতে পারে (Google/Firebase)।\n\n" +
+            "✓ তখন সেরা উপায় — Samsung Secure Folder (তোমার A07-তে আছে):\n" +
+            "Settings → Biometrics and security → Secure Folder → Add apps → ${app.label}\n" +
+            "Secure Folder-এর ভিতরে দ্বিতীয় copy চলবে, আলাদা account login হবে, signature আসল থাকায় Muse-ও চলবে।\n\n" +
+            "অথবা Work Profile / Dual Messenger (messaging app-এর জন্য)।"
+        AlertDialog.Builder(this).setTitle("Clone crash হলে").setMessage(msg)
+            .setPositiveButton("Secure Folder / Dual Guide") { _, _ -> showDualGuide() }
+            .setNegativeButton("বন্ধ", null).show()
+    }
+
+    // ---------- root mode ----------
+    private fun updateRootButton() {
+        val info = RootManager.detect()
+        rootBtn.text = if (rootMode) "Root Mode: ON (${info.manager}) — বন্ধ করতে tap করো"
+                       else "Root Mode: OFF — চালু করতে tap করো (${info.manager})"
+    }
+
+    private fun toggleRootMode() {
+        if (rootMode) {
+            rootMode = false; updateRootButton(); toast("Root Mode বন্ধ"); return
+        }
+        val info = RootManager.detect()
+        AlertDialog.Builder(this)
+            .setTitle("Root Mode চালু করবে?")
+            .setMessage("Root পাওয়া গেছে: ${info.manager}\n${info.detail}\n\n" +
+                "Root দিয়ে যা হবে:\n" +
+                "• Clone install (pm install-multiple, prompt ছাড়া)\n" +
+                "• Split APK path পড়া / copy করা\n" +
+                "• Clone data clear, permission grant, force stop\n\n" +
+                "⚠ KernelSU temporary (jailbreak) root হলে phone restart করলেই root চলে যাবে, আবার root করতে হবে।\n" +
+                "⚠ অন্য app-এর private/login data copy করা হবে না।\n\n" +
+                "চালু করলে root permission-এর prompt আসবে — Allow দিও।")
+            .setPositiveButton("চালু করো") { _, _ ->
+                toast("Root permission চাওয়া হচ্ছে…")
+                thread {
+                    val (ok, out) = RootManager.checkRoot()
+                    runOnUiThread {
+                        if (ok) { rootMode = true; updateRootButton(); toast("Root Mode ON ✓ $out") }
+                        else AlertDialog.Builder(this).setTitle("Root পাওয়া যায়নি")
+                            .setMessage("Manager app-এ XENO App Cloner-কে Superuser Allow দাও, তারপর আবার চেষ্টা করো।\n\n$out")
+                            .setPositiveButton("ঠিক আছে", null).show()
+                    }
+                }
+            }
+            .setNegativeButton("বাতিল", null)
+            .show()
+    }
+
+    private fun clonePkgOf(app: AppItem) = clonePackageName(app.pkg)
+
+    private fun rootClearClone(app: AppItem) {
+        val clonePkg = clonePkgOf(app)
+        AlertDialog.Builder(this).setTitle("Clone data clear?")
+            .setMessage("$clonePkg-এর সব data মুছে যাবে (login-সহ)। আসল app-এর কিছু হবে না।")
+            .setPositiveButton("Clear করো") { _, _ ->
+                thread {
+                    val (ok, out) = RootManager.clearData(clonePkg)
+                    runOnUiThread { toast(if (ok) "Clone data clear হয়ে গেছে ✓" else "হয়নি: $out (clone install আছে তো?)") }
+                }
+            }
+            .setNegativeButton("বাতিল", null).show()
+    }
+
+    private fun rootGrantClone(app: AppItem) {
+        val clonePkg = clonePkgOf(app)
+        thread {
+            val perms = try {
+                packageManager.getPackageInfo(app.pkg, PackageManager.GET_PERMISSIONS)
+                    .requestedPermissions?.toList() ?: emptyList()
+            } catch (e: Exception) { emptyList() }
+            val (ok, total) = RootManager.grantAllPermissions(clonePkg, perms)
+            runOnUiThread { toast("Permission দেওয়া হয়েছে: $ok/$total") }
+        }
+    }
+
+    private fun rootRestartClone(app: AppItem) {
+        val clonePkg = clonePkgOf(app)
+        thread {
+            RootManager.forceStop(clonePkg)
+            val (ok, out) = RootManager.launch(clonePkg)
+            runOnUiThread { toast(if (ok) "Clone খোলা হচ্ছে…" else "খোলা যায়নি: $out") }
+        }
     }
 
     // ---------- dual app / work profile ----------
