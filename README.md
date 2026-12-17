@@ -1,4 +1,4 @@
-# XENO App Cloner v1.0
+# XENO App Cloner v1.1
 By XENO Technology. Separate logo: gold + cyan overlapping app squares with X.
 
 ## Features
@@ -39,3 +39,21 @@ Package: com.xeno.appcloner, minSdk 26, targetSdk 34, versionCode 1 / 1.0
   WhatsApp note) + in-app "which apps clone / won't" guide (Bangla).
 - System-app toggle. Target device Galaxy A07 (SM-A075F, Android 17,
   One UI): Samsung Dual Messenger guide, targetSdk 34 installs fine.
+
+## v1.1 update (large split apps, e.g. Muse)
+- Streaming clone engine: entries processed one at a time, zip + v2 signing
+  streamed in 1MB chunks. Cloning a 200-400MB split app no longer loads the
+  whole APK into RAM (v1.0 could OOM on Galaxy A07-class phones).
+- Split merge improved: preferred-ABI native libs only (16KB aligned),
+  feature-split dex renumbered, assets/META-INF/services merged, config-split
+  res skipped (no matching arsc entries), free-space check, progress in MB,
+  result verified (manifest + classes.dex present).
+- Manifest: split requirements stripped (isSplitRequired/requiredSplitTypes/
+  splitTypes) so merged clone installs; authorities, custom permissions,
+  deep-link scheme/host, meta-data, queries and process references renamed;
+  component class names untouched.
+- Faster same-length package rename; huge media/model assets skipped.
+- Muse/Meta AI + Firebase/Google-services detection with honest warning:
+  clone should install, but login/push may fail signature checks; Dual App /
+  Work Profile is the reliable path for a second Muse account.
+- versionCode 2 / 1.1, Galaxy A07 Android 17 target.

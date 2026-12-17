@@ -98,7 +98,7 @@ class MainActivity : Activity() {
         val titles = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0)
             addView(tv("XENO App Cloner", 23f, Color.WHITE, true))
-            addView(tv("একই app দুইবার • Dual App • APK Backup", 13f, cyan))
+            addView(tv("v1.1 • একই app দুইবার • বড় split app clone", 13f, cyan))
         }
         header.addView(logo); header.addView(titles)
         root.addView(header)
@@ -268,17 +268,16 @@ class MainActivity : Activity() {
     private fun clonePackageName(oldPkg: String): String {
         // Same length as original: lets us rename package references inside
         // dex/native/assets too, so far more apps actually run as clones.
-        val chars = oldPkg.toCharArray()
-        var i = chars.size - 1
-        while (i >= 0 && !chars[i].isLetter()) i--
-        if (i < 0) return oldPkg + "x"
-        val orig = chars[i]
-        for (c in listOf('x', 'y', 'z', 'q', 'w')) {
-            if (c == orig) continue
-            chars[i] = c
-            val candidate = String(chars)
-            val exists = try { packageManager.getPackageInfo(candidate, 0); true } catch (e: Exception) { false }
-            if (!exists) return candidate
+        // Try changing the last letters first, then earlier ones, so a
+        // second/third clone of the same app also gets a fresh package.
+        val positions = oldPkg.indices.reversed().filter { oldPkg[it].isLetter() }
+        for (pos in positions.take(4)) {
+            for (c in listOf('x', 'y', 'z', 'q', 'w', 'k', 'j')) {
+                if (c == oldPkg[pos]) continue
+                val candidate = oldPkg.substring(0, pos) + c + oldPkg.substring(pos + 1)
+                val exists = try { packageManager.getPackageInfo(candidate, 0); true } catch (e: Exception) { false }
+                if (!exists) return candidate
+            }
         }
         return oldPkg + "x"
     }
@@ -297,8 +296,20 @@ class MainActivity : Activity() {
                 "Google-এর নিজের app — clone চলবে না।"
             p == "com.whatsapp" || p == "com.whatsapp.w4b" ->
                 "WhatsApp clone অনেক সময় চলে, কিন্তু registration-এ আটকাতে পারে। Samsung Dual Messenger-এ WhatsApp সবচেয়ে ভালো চলে।"
+            p.contains("muse") || l.contains("muse") || p.contains("meta.ai") || l.contains("meta ai") ->
+                "Muse / Meta AI clone বানানো যাবে (split merge + streaming v1.1), install-ও হওয়ার কথা। কিন্তু login Google/Meta signature check-এ আটকাতে পারে — clone-এ sign-in না হলে Dual App / Work Profile-এ Muse চালাও, ওখানে login ঠিক থাকে।"
             else -> null
         }
+    }
+
+    private fun firebaseWarning(app: AppItem): String? {
+        return try {
+            val ai = packageManager.getApplicationInfo(app.pkg, PackageManager.GET_META_DATA)
+            val keys = ai.metaData?.keySet()?.joinToString(" ")?.lowercase() ?: ""
+            if (keys.contains("firebase") || keys.contains("google_app_id") || keys.contains("gcm") || keys.contains("fcm"))
+                "এই app-এ Firebase/Google services আছে। Clone-এ push notification আর Google login কাজ নাও করতে পারে (signature বদলে যায়)। App খুললেও login আটকালে Dual App / Work Profile ব্যবহার করো।"
+            else null
+        } catch (e: Exception) { null }
     }
 
     private fun showCloneInfo() {
@@ -309,7 +320,8 @@ class MainActivity : Activity() {
             "⚠ চলতেও পারে, নাও পারে:\n" +
             "• WhatsApp (registration আটকাতে পারে)\n" +
             "• Google login লাগে এমন app\n" +
-            "• Split APK-ওয়ালা বড় app (merge করে দেওয়া হয়, তবু কিছু ভাঙতে পারে)\n\n" +
+            "• Split APK-ওয়ালা বড় app — Muse-সহ (v1.1-এ split merge + streaming, install হওয়ার কথা; login signature check-এ আটকাতে পারে)\n" +
+            "• Firebase/Google login-ওয়ালা app (push/login নাও চলতে পারে)\n\n" +
             "✗ Clone চলবে না:\n" +
             "• Banking / bKash / Nagad / payment app\n" +
             "• Netflix / Prime Video (DRM)\n" +
@@ -326,6 +338,8 @@ class MainActivity : Activity() {
         val newPkg = clonePackageName(app.pkg)
         val warn = StringBuilder()
         knownProblem(app)?.let { warn.append("⚠ $it\n\n") }
+        firebaseWarning(app)?.let { warn.append("⚠ $it\n\n") }
+        if (app.sizeBytes > 150L * 1024 * 1024) warn.append("বড় app (${fmtSize(app.sizeBytes)}) — clone হতে কয়েক মিনিট লাগতে পারে, phone-এ প্রায় ${fmtSize(app.sizeBytes * 2)} খালি জায়গা রাখো।\n\n")
         warn.append("Clone package: $newPkg\n\n")
         warn.append("✓ আলাদা data, আলাদা account login করা যাবে\n")
         warn.append("✓ আসল app-এর কোনো ক্ষতি হবে না\n")

@@ -1,10 +1,15 @@
 package com.xeno.appcloner
 
 import android.content.Context
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.KeyPairGenerator
@@ -21,69 +26,125 @@ import javax.security.auth.x500.X500Principal
 object CloneEngine {
 
     // ---------- public API ----------
+    // Streaming engine (v1.1): entries are processed one at a time and written
+    // straight to a temp file, so cloning a 200-400MB split app (e.g. Muse)
+    // does not load the whole APK into RAM and OOM on Galaxy A07-class phones.
     fun makeCloneApk(ctx: Context, srcApk: File, oldPkg: String, newPkg: String, outFile: File, splitApks: List<File> = emptyList(), progress: (String) -> Unit) {
-        progress("APK পড়া হচ্ছে…")
-        val zip = ZipFile(srcApk)
-        val entries = mutableListOf<ZipEntryData>()
-        val en = zip.entries()
-        while (en.hasMoreElements()) {
-            val e = en.nextElement()
-            if (e.isDirectory) continue
-            val upper = e.name.uppercase()
-            if (upper.startsWith("META-INF/") && (upper.endsWith(".SF") || upper.endsWith(".RSA") ||
-                    upper.endsWith(".DSA") || upper.endsWith(".EC") || upper.endsWith(".MF"))) continue
-            var bytes = zip.getInputStream(e).readBytes()
-            when (e.name) {
-                "AndroidManifest.xml" -> { progress("Package name বদলানো হচ্ছে…"); bytes = patchManifest(bytes, oldPkg, newPkg) }
-                "resources.arsc" -> { progress("Resources ঠিক করা হচ্ছে…"); bytes = smartReplace(patchArsc(bytes, oldPkg, newPkg), oldPkg, newPkg) }
-                else -> bytes = smartReplace(bytes, oldPkg, newPkg)
-            }
-            val stored = e.method == java.util.zip.ZipEntry.STORED || e.name.endsWith(".so") || e.name == "resources.arsc"
-            entries.add(ZipEntryData(e.name, bytes, stored, e.time))
-        }
-        zip.close()
-        // Merge useful parts of split APKs (native libs, assets, dex, res) into the clone
-        if (splitApks.isNotEmpty()) {
-            progress("Split APK merge করা হচ্ছে…")
-            val existing = entries.map { it.name }.toMutableSet()
-            var dexCount = entries.count { it.name.matches(Regex("classes\\d*\\.dex")) }
-            for (split in splitApks) {
-                try {
-                    val sz = ZipFile(split)
-                    val se = sz.entries()
-                    while (se.hasMoreElements()) {
-                        val e = se.nextElement()
-                        if (e.isDirectory) continue
-                        val n = e.name
-                        if (n == "AndroidManifest.xml" || n == "resources.arsc") continue
-                        if (n.uppercase().startsWith("META-INF/")) continue
-                        var target = n
-                        if (n.matches(Regex("classes\\d*\\.dex"))) {
-                            dexCount++
-                            target = if (dexCount == 1) "classes.dex" else "classes$dexCount.dex"
-                        } else if (target in existing) continue
-                        if (!(target.startsWith("lib/") || target.startsWith("assets/") ||
-                                target.startsWith("res/") || target.endsWith(".dex"))) continue
-                        val bytes = smartReplace(sz.getInputStream(e).readBytes(), oldPkg, newPkg)
-                        val stored = e.method == java.util.zip.ZipEntry.STORED || target.endsWith(".so")
-                        entries.add(ZipEntryData(target, bytes, stored, e.time))
-                        existing.add(target)
-                    }
-                    sz.close()
-                } catch (ex: Exception) { /* skip unreadable split */ }
-            }
-        }
-        progress("Clone APK বানানো হচ্ছে…")
-        val unsigned = writeZip(entries)
-        progress("Sign করা হচ্ছে…")
-        val signed = signV2(ctx, unsigned)
+        val totalBytes = srcApk.length() + splitApks.sumOf { it.length() }
+        val free = outFile.parentFile?.usableSpace ?: Long.MAX_VALUE
+        if (free < totalBytes * 2 + 50L * 1024 * 1024)
+            throw IllegalStateException("Phone-এ জায়গা কম। Clone-এর জন্য প্রায় ${(totalBytes * 2 / 1048576)}MB খালি জায়গা লাগবে।")
         outFile.parentFile?.mkdirs()
-        outFile.writeBytes(signed)
-        progress("হয়ে গেছে")
+        val unsigned = File(outFile.parentFile, outFile.name + ".unsigned.tmp")
+        val writer = StreamingZipWriter(unsigned)
+        val existing = mutableSetOf<String>()
+        var dexCount = 0
+        var processed = 0L
+        var lastReportMb = -1L
+        fun report(stage: String) {
+            val mb = processed / 1048576
+            if (mb != lastReportMb) { lastReportMb = mb; progress("$stage ${mb}MB / ${totalBytes / 1048576}MB") }
+        }
+        fun shouldReplace(name: String, size: Long): Boolean {
+            val n = name.lowercase()
+            if (n.endsWith(".dex") || n.endsWith(".so") || n == "resources.arsc") return true
+            if (size > 24L * 1024 * 1024) return false // huge model/media assets: no package string inside
+            val skip = listOf(".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mp3", ".ogg", ".wav",
+                ".ttf", ".otf", ".woff", ".woff2", ".zip", ".gz", ".xz", ".7z", ".pdf")
+            return skip.none { n.endsWith(it) }
+        }
+        fun addEntry(name: String, raw: ByteArray, wasStored: Boolean, time: Long) {
+            var bytes = raw
+            when {
+                name == "AndroidManifest.xml" -> bytes = patchManifest(bytes, oldPkg, newPkg)
+                name == "resources.arsc" -> bytes = smartReplace(patchArsc(bytes, oldPkg, newPkg), oldPkg, newPkg)
+                shouldReplace(name, bytes.size.toLong()) -> bytes = smartReplace(bytes, oldPkg, newPkg)
+            }
+            val stored = wasStored || name.endsWith(".so") || name == "resources.arsc"
+            writer.add(name, bytes, stored, time)
+            existing.add(name)
+        }
+        try {
+            progress("APK পড়া হচ্ছে…")
+            ZipFile(srcApk).use { zip ->
+                val en = zip.entries()
+                while (en.hasMoreElements()) {
+                    val e = en.nextElement()
+                    if (e.isDirectory) continue
+                    val upper = e.name.uppercase()
+                    if (upper.startsWith("META-INF/") && (upper.endsWith(".SF") || upper.endsWith(".RSA") ||
+                            upper.endsWith(".DSA") || upper.endsWith(".EC") || upper.endsWith(".MF") ||
+                            upper.contains("MANIFEST.MF"))) continue
+                    // Drop native libs for ABIs this phone cannot use (slims big clones)
+                    if (e.name.startsWith("lib/")) {
+                        val abi = e.name.split("/").getOrNull(1) ?: ""
+                        if (abi.isNotEmpty() && abi !in Build.SUPPORTED_ABIS) { processed += maxOf(0, e.size); continue }
+                    }
+                    val bytes = zip.getInputStream(e).readBytes()
+                    processed += bytes.size; report("Clone বানানো হচ্ছে…")
+                    if (e.name.matches(Regex("classes\\d*\\.dex"))) dexCount++
+                    addEntry(e.name, bytes, e.method == java.util.zip.ZipEntry.STORED, e.time)
+                }
+            }
+            if (splitApks.isNotEmpty()) {
+                progress("Split APK merge করা হচ্ছে (${splitApks.size}টা)…")
+                for (split in splitApks) {
+                    val splitName = split.name.lowercase()
+                    val isConfigSplit = splitName.contains("config.") || splitName.contains("split_config")
+                    try {
+                        ZipFile(split).use { sz ->
+                            val se = sz.entries()
+                            while (se.hasMoreElements()) {
+                                val e = se.nextElement()
+                                if (e.isDirectory) continue
+                                val n = e.name
+                                if (n == "AndroidManifest.xml" || n == "resources.arsc") continue
+                                val upper = n.uppercase()
+                                if (upper.startsWith("META-INF/") && !upper.startsWith("META-INF/SERVICES/")) continue
+                                var target = n
+                                when {
+                                    n.matches(Regex("classes\\d*\\.dex")) -> {
+                                        dexCount++
+                                        target = if (dexCount == 1) "classes.dex" else "classes$dexCount.dex"
+                                    }
+                                    n.startsWith("lib/") -> {
+                                        val abi = n.split("/").getOrNull(1) ?: ""
+                                        if (abi.isNotEmpty() && abi !in Build.SUPPORTED_ABIS) continue
+                                        if (target in existing) continue
+                                    }
+                                    // Config-split res/ has no matching arsc entries in base;
+                                    // merging it only bloats/breaks. Base resources are used.
+                                    isConfigSplit && n.startsWith("res/") -> continue
+                                    n.startsWith("assets/") || n.startsWith("res/") ||
+                                        upper.startsWith("META-INF/SERVICES/") || n.startsWith("kotlin/") -> {
+                                        if (target in existing) continue
+                                    }
+                                    else -> continue
+                                }
+                                val bytes = sz.getInputStream(e).readBytes()
+                                processed += bytes.size; report("Split merge হচ্ছে…")
+                                addEntry(target, bytes, e.method == java.util.zip.ZipEntry.STORED, e.time)
+                            }
+                        }
+                    } catch (ex: Exception) { progress("একটা split পড়া যায়নি, বাদ দেওয়া হলো") }
+                }
+            }
+            writer.finish()
+            if ("AndroidManifest.xml" !in existing) throw IllegalStateException("Manifest পাওয়া যায়নি")
+            if (dexCount == 0) throw IllegalStateException("Dex পাওয়া যায়নি")
+            progress("Sign করা হচ্ছে…")
+            signV2File(ctx, unsigned, outFile)
+            // verify result opens and has core entries
+            ZipFile(outFile).use { z ->
+                require(z.getEntry("AndroidManifest.xml") != null) { "Clone verify fail: manifest" }
+                require(z.getEntry("classes.dex") != null) { "Clone verify fail: dex" }
+            }
+            progress("হয়ে গেছে")
+        } finally {
+            try { writer.closeQuietly() } catch (e: Exception) {}
+            unsigned.delete()
+        }
     }
-
-    private data class ZipEntryData(val name: String, val data: ByteArray, val stored: Boolean, val time: Long)
-
 
     /**
      * Same-length package rename inside raw bytes (dex, .so, assets, arsc).
@@ -102,7 +163,9 @@ object CloneEngine {
         if (data.size < oldB.size) return data
         var out: ByteArray? = null
         var i = 0
+        val first = oldB[0]
         while (i <= data.size - oldB.size) {
+            if (data[i] != first) { i += unit; continue }
             var match = true
             for (j in oldB.indices) if (data[i + j] != oldB[j]) { match = false; break }
             if (match) {
@@ -139,7 +202,7 @@ object CloneEngine {
         return out ?: data
     }
 
-    // ---------- zip writer with alignment ----------
+    // ---------- streaming zip writer with alignment ----------
     private fun dosTime(ms: Long): Pair<Int, Int> {
         val c = Calendar.getInstance(); if (ms > 0) c.timeInMillis = ms
         val year = maxOf(1980, c.get(Calendar.YEAR))
@@ -148,54 +211,67 @@ object CloneEngine {
         return time to date
     }
 
-    private fun writeZip(entries: List<ZipEntryData>): ByteArray {
-        val out = ByteArrayOutputStream()
-        val central = ByteArrayOutputStream()
-        fun w16(v: Int, s: ByteArrayOutputStream = out) { s.write(v and 0xff); s.write((v shr 8) and 0xff) }
-        fun w32(v: Long, s: ByteArrayOutputStream = out) { for (i in 0..3) s.write(((v shr (8 * i)) and 0xff).toInt()) }
-        for (e in entries) {
-            val nameBytes = e.name.toByteArray(Charsets.UTF_8)
-            val crc = CRC32(); crc.update(e.data)
+    private class StreamingZipWriter(file: File) {
+        private val out = BufferedOutputStream(FileOutputStream(file), 1 shl 20)
+        private var offset = 0L
+        private data class Central(val name: ByteArray, val method: Int, val time: Int, val date: Int,
+                                   val crc: Long, val compSize: Long, val size: Long, val localOffset: Long)
+        private val central = mutableListOf<Central>()
+        private var finished = false
+        private fun write(b: ByteArray) { out.write(b); offset += b.size }
+        private fun w16(v: Int) { write(byteArrayOf(v.toByte(), (v shr 8).toByte())) }
+        private fun w32(v: Long) { write(byteArrayOf(v.toByte(), (v shr 8).toByte(), (v shr 16).toByte(), (v shr 24).toByte())) }
+
+        fun add(name: String, data: ByteArray, stored: Boolean, timeMs: Long) {
+            val nameBytes = name.toByteArray(Charsets.UTF_8)
+            val crc = CRC32(); crc.update(data)
             val compressed: ByteArray
             val method: Int
-            if (e.stored) { compressed = e.data; method = 0 } else {
+            if (stored) { compressed = data; method = 0 } else {
                 val def = Deflater(Deflater.DEFAULT_COMPRESSION, true)
-                def.setInput(e.data); def.finish()
+                def.setInput(data); def.finish()
                 val buf = ByteArrayOutputStream(); val tmp = ByteArray(65536)
                 while (!def.finished()) { val n = def.deflate(tmp); buf.write(tmp, 0, n) }
                 def.end(); compressed = buf.toByteArray(); method = 8
             }
-            val align = if (e.stored && e.name.endsWith(".so")) 16384 else if (e.stored && e.name == "resources.arsc") 4096 else 4
+            val align = if (stored && name.endsWith(".so")) 16384 else if (stored && name == "resources.arsc") 4096 else 4
             var extraLen = 0
-            if (e.stored) {
-                val offset = out.size() + 30 + nameBytes.size
-                extraLen = ((align - offset % align) % align)
+            if (stored) {
+                val dataOffset = offset + 30 + nameBytes.size
+                extraLen = ((align - dataOffset % align) % align).toInt()
                 if (extraLen in 1..3) extraLen += align
             }
-            val localOffset = out.size()
-            val (time, date) = dosTime(e.time)
+            val localOffset = offset
+            val (time, date) = dosTime(timeMs)
             w32(0x04034b50); w16(if (method == 8) 20 else 10); w16(0x800); w16(method)
-            w16(time); w16(date); w32(crc.value); w32(compressed.size.toLong()); w32(e.data.size.toLong())
+            w16(time); w16(date); w32(crc.value); w32(compressed.size.toLong()); w32(data.size.toLong())
             w16(nameBytes.size); w16(extraLen)
-            out.write(nameBytes)
+            write(nameBytes)
             if (extraLen >= 4) {
                 w16(0xd935); w16(extraLen - 4)
-                repeat(extraLen - 4) { out.write(0) }
+                write(ByteArray(extraLen - 4))
             }
-            out.write(compressed)
-            // central
-            w32(0x02014b50, central); w16(20, central); w16(if (method == 8) 20 else 10, central)
-            w16(0x800, central); w16(method, central); w16(time, central); w16(date, central)
-            w32(crc.value, central); w32(compressed.size.toLong(), central); w32(e.data.size.toLong(), central)
-            w16(nameBytes.size, central); w16(0, central); w16(0, central); w16(0, central); w16(0, central)
-            w32(0, central); w32(localOffset.toLong(), central)
-            central.write(nameBytes)
+            write(compressed)
+            central.add(Central(nameBytes, method, time, date, crc.value, compressed.size.toLong(), data.size.toLong(), localOffset))
         }
-        val cdOffset = out.size()
-        out.write(central.toByteArray())
-        w32(0x06054b50); w16(0); w16(0); w16(entries.size); w16(entries.size)
-        w32(central.size().toLong()); w32(cdOffset.toLong()); w16(0)
-        return out.toByteArray()
+
+        fun finish() {
+            if (finished) return
+            val cdOffset = offset
+            for (c in central) {
+                w32(0x02014b50); w16(20); w16(if (c.method == 8) 20 else 10)
+                w16(0x800); w16(c.method); w16(c.time); w16(c.date)
+                w32(c.crc); w32(c.compSize); w32(c.size)
+                w16(c.name.size); w16(0); w16(0); w16(0); w16(0)
+                w32(0); w32(c.localOffset)
+                write(c.name)
+            }
+            val cdSize = offset - cdOffset
+            w32(0x06054b50); w16(0); w16(0); w16(central.size); w16(central.size)
+            w32(cdSize); w32(cdOffset); w16(0)
+            out.flush(); out.close(); finished = true
+        }
+        fun closeQuietly() { if (!finished) { try { out.close() } catch (e: Exception) {} } }
     }
 
     // ---------- APK Signature Scheme v2 ----------
@@ -260,6 +336,91 @@ object CloneEngine {
         val finalEocd = eocdBytes.copyOf()
         ByteBuffer.wrap(finalEocd).order(ByteOrder.LITTLE_ENDIAN).putInt(16, cdOffset + block.size)
         return before + block + cd + finalEocd
+    }
+
+    // Streaming v2 signer for large APKs: digests and copies in 1MB chunks.
+    private fun signV2File(ctx: Context, unsigned: File, outFile: File) {
+        val raf = RandomAccessFile(unsigned, "r")
+        val len = raf.length()
+        var eocd = -1L
+        val tailSize = minOf(len, 65557L).toInt()
+        val tail = ByteArray(tailSize)
+        raf.seek(len - tailSize); raf.readFully(tail)
+        for (i in tailSize - 22 downTo 0) {
+            if (tail[i] == 0x50.toByte() && tail[i + 1] == 0x4b.toByte() && tail[i + 2] == 5.toByte() && tail[i + 3] == 6.toByte()) { eocd = len - tailSize + i; break }
+        }
+        require(eocd >= 0) { "EOCD not found" }
+        val eocdBytes = ByteArray((len - eocd).toInt())
+        raf.seek(eocd); raf.readFully(eocdBytes)
+        val ebuf = ByteBuffer.wrap(eocdBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val cdSize = ebuf.getInt(12).toLong() and 0xffffffffL
+        val cdOffset = ebuf.getInt(16).toLong() and 0xffffffffL
+        val eocdForDigest = eocdBytes.copyOf()
+        ByteBuffer.wrap(eocdForDigest).order(ByteOrder.LITTLE_ENDIAN).putInt(16, cdOffset.toInt())
+
+        val chunkDigests = mutableListOf<ByteArray>()
+        fun digestSection(start: Long, size: Long, overrideBytes: ByteArray? = null) {
+            if (size == 0L && overrideBytes == null) {
+                val md = MessageDigest.getInstance("SHA-256")
+                md.update(0xa5.toByte()); md.update(u32le(0)); chunkDigests.add(md.digest()); return
+            }
+            var pos = 0L
+            val buf = ByteArray(1024 * 1024)
+            while (pos < size) {
+                val n = minOf(buf.size.toLong(), size - pos).toInt()
+                if (overrideBytes != null) System.arraycopy(overrideBytes, pos.toInt(), buf, 0, n)
+                else { raf.seek(start + pos); raf.readFully(buf, 0, n) }
+                val md = MessageDigest.getInstance("SHA-256")
+                md.update(0xa5.toByte()); md.update(u32le(n)); md.update(buf, 0, n)
+                chunkDigests.add(md.digest()); pos += n
+            }
+        }
+        digestSection(0, cdOffset)
+        digestSection(cdOffset, cdSize)
+        digestSection(0, eocdForDigest.size.toLong(), eocdForDigest)
+        val topMd = MessageDigest.getInstance("SHA-256")
+        topMd.update(0x5a.toByte()); topMd.update(u32le(chunkDigests.size))
+        for (d in chunkDigests) topMd.update(d)
+        val topDigest = topMd.digest()
+
+        val (privateKey, cert) = getOrCreateKey()
+        val alg = 0x0103
+        val digestsSeq = lp(u32le(alg) + lp(topDigest))
+        val certsSeq = lp(cert.encoded)
+        val signedData = lp(digestsSeq) + lp(certsSeq) + lp(ByteArray(0))
+        val signer = Signature.getInstance("SHA256withRSA")
+        signer.initSign(privateKey); signer.update(signedData)
+        val sig = signer.sign()
+        val sigsSeq = lp(u32le(alg) + lp(sig))
+        val signerContent = lp(signedData) + lp(sigsSeq) + lp(cert.publicKey.encoded)
+        val v2Value = lp(lp(signerContent))
+        val pair = u64le(4L + v2Value.size) + u32le(0x7109871a) + v2Value
+        val blockSize = pair.size + 8L + 16L
+        val block = u64le(blockSize) + pair + u64le(blockSize) + "APK Sig Block 42".toByteArray(Charsets.US_ASCII)
+        val finalEocd = eocdBytes.copyOf()
+        ByteBuffer.wrap(finalEocd).order(ByteOrder.LITTLE_ENDIAN).putInt(16, (cdOffset + block.size).toInt())
+
+        BufferedOutputStream(FileOutputStream(outFile), 1 shl 20).use { out ->
+            FileInputStream(unsigned).use { input ->
+                var remaining = cdOffset
+                val buf = ByteArray(1 shl 20)
+                while (remaining > 0) {
+                    val n = input.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+                    if (n < 0) break
+                    out.write(buf, 0, n); remaining -= n
+                }
+                out.write(block)
+                // central directory follows in the same stream
+                var cdRemaining = cdSize
+                while (cdRemaining > 0) {
+                    val n = input.read(buf, 0, minOf(buf.size.toLong(), cdRemaining).toInt())
+                    if (n < 0) break
+                    out.write(buf, 0, n); cdRemaining -= n
+                }
+            }
+            out.write(finalEocd)
+        }
+        raf.close()
     }
 
     private fun getOrCreateKey(): Pair<java.security.PrivateKey, X509Certificate> {
@@ -410,20 +571,32 @@ object CloneEngine {
                     val attr = sp.strings.getOrElse(aNameIdx) { "" }
                     val value = sp.strings[rawIdx]
                     var newValue: String? = null
+                    // Class-name attributes must keep the original package (classes
+                    // still live under it); everything else that references the
+                    // package (authorities, permissions, deep-link scheme/host,
+                    // meta-data, queries, process, affinity) moves to the clone.
+                    val classNameAttr = attr == "name" && elem in setOf(
+                        "activity", "activity-alias", "service", "receiver", "provider", "application", "instrumentation")
                     when {
                         elem == "manifest" && attr == "package" -> newValue = newPkg
-                        attr == "authorities" && value.contains(oldPkg) -> newValue = value.replace(oldPkg, newPkg)
+                        // Strip split requirements: splits are merged into one APK,
+                        // otherwise install fails with "missing split".
+                        attr in setOf("isSplitRequired", "requiredSplitTypes", "splitTypes") -> newValue = ""
                         attr == "sharedUserId" -> newValue = newPkg
-                        attr == "taskAffinity" && value.contains(oldPkg) -> newValue = value.replace(oldPkg, newPkg)
-                        (elem == "permission" || elem == "permission-group" || elem == "permission-tree") && attr == "name" && value.startsWith("$oldPkg.") ->
-                            newValue = newPkg + value.removePrefix(oldPkg)
-                        (elem == "uses-permission" || elem == "uses-permission-sdk-23") && attr == "name" && value.startsWith("$oldPkg.") ->
-                            newValue = newPkg + value.removePrefix(oldPkg)
-                        elem == "package" && attr == "name" && value == oldPkg -> newValue = newPkg
                         elem == "application" && attr == "label" && !value.startsWith("@") && value.isNotEmpty() ->
                             newValue = "$value 2"
-                        elem == "meta-data" && attr == "value" && value.contains(oldPkg) && value.contains("provider", true) ->
-                            newValue = value.replace(oldPkg, newPkg)
+                        !classNameAttr && attr !in setOf("parentActivityName", "targetActivity") &&
+                            value.contains(oldPkg) -> {
+                            val replaced = value.replace(oldPkg, newPkg)
+                            // Only take it if the package appears as a package/authority/
+                            // scheme reference, not inside a class name (capital segment).
+                            val idx = value.indexOf(oldPkg)
+                            val after = value.getOrNull(idx + oldPkg.length)
+                            val afterNext = value.getOrNull(idx + oldPkg.length + 1)
+                            val okRef = after == null || after in ":;/\"' " ||
+                                (after == '.' && afterNext != null && (afterNext.isLowerCase() || afterNext.isDigit() || afterNext == '_'))
+                            if (okRef) newValue = replaced
+                        }
                     }
                     if (newValue != null && newValue != value) {
                         val idx = addString(newValue)
