@@ -1,1 +1,31 @@
-# XENO App Cloner
+# XENO App Cloner v1.0
+By XENO Technology. Separate logo: gold + cyan overlapping app squares with X.
+
+## Features
+- Installed app list with search, version, size, split count
+- **Clone APK (experimental)**: repackages an app with a new package name
+  (`<package>.xeno`), patches binary AndroidManifest.xml (package, provider
+  authorities, custom permissions, taskAffinity, sharedUserId, label + " 2")
+  and resources.arsc package name, re-signs on-device with APK Signature
+  Scheme v2 using an AndroidKeyStore RSA key. Clone installs beside the
+  original with fully separate data / account.
+- **APK Backup / Extract**: copies base + split APKs to
+  Downloads/XenoCloner/<app>/, share sheet included.
+- **Clone Shortcut**: pinned home-screen shortcut "<App> 2" (same data —
+  labelled honestly in-app).
+- **Dual App Guide**: per-manufacturer steps (Samsung Dual Messenger,
+  Xiaomi Dual Apps, Oppo/Realme/OnePlus Clone Apps, vivo App Clone,
+  Infinix/Tecno XClone) + tries to open the right settings screen.
+- **Work Profile** guidance + profile detection: real data isolation,
+  works for every app.
+
+## Honest limits
+- Banking/payment, DRM (Netflix), anti-cheat games: clone will not work
+  (signature checks). Use Dual App / Work Profile for those.
+- Split-APK apps: clone uses base APK only, may not install/run.
+- Google sign-in / Play Services / Firebase may break in clones.
+- Debug-signed (own keystore key generated on device); install permission
+  ("install unknown apps") needed for clones.
+- QUERY_ALL_PACKAGES used to list apps (sideload app, not Play Store).
+
+Package: com.xeno.appcloner, minSdk 26, targetSdk 34, versionCode 1 / 1.0

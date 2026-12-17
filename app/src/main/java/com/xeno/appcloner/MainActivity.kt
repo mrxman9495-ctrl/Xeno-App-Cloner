@@ -1,0 +1,458 @@
+package com.xeno.appcloner
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ComponentName
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.UserManager
+import android.provider.MediaStore
+import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.BaseAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.concurrent.thread
+
+class MainActivity : Activity() {
+
+    private val navy = Color.parseColor("#071126")
+    private val card = Color.parseColor("#0E1E3D")
+    private val cyan = Color.parseColor("#00E5FF")
+    private val gold = Color.parseColor("#FFC107")
+    private val muted = Color.parseColor("#9FB3C8")
+
+    data class AppItem(val label: String, val pkg: String, val version: String, val info: ApplicationInfo, val sizeBytes: Long, val splits: Int)
+
+    private var allApps: List<AppItem> = emptyList()
+    private var shownApps: List<AppItem> = emptyList()
+    private lateinit var adapter: AppAdapter
+    private lateinit var statusText: TextView
+    private val iconCache = mutableMapOf<String, Drawable>()
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+    private fun rounded(color: Int, radius: Int = 18, stroke: Int? = null): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(color); cornerRadius = dp(radius).toFloat()
+            if (stroke != null) setStroke(dp(1), stroke)
+        }
+    private fun tv(text: String, size: Float, color: Int = Color.WHITE, bold: Boolean = false): TextView =
+        TextView(this).apply {
+            this.text = text; textSize = size; setTextColor(color)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+        }
+    private fun actionButton(text: String, bg: Int, fg: Int = navy): Button =
+        Button(this).apply {
+            this.text = text; textSize = 14f; setTextColor(fg); isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD; background = rounded(bg, 14)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50)).apply { topMargin = dp(8) }
+        }
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(navy)
+            setPadding(dp(16), dp(18), dp(16), dp(10))
+        }
+        // header
+        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val logo = ImageView(this).apply {
+            setImageResource(R.mipmap.ic_launcher)
+            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56))
+        }
+        val titles = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0)
+            addView(tv("XENO App Cloner", 23f, Color.WHITE, true))
+            addView(tv("একই app দুইবার • Dual App • APK Backup", 13f, cyan))
+        }
+        header.addView(logo); header.addView(titles)
+        root.addView(header)
+
+        statusText = tv("App list লোড হচ্ছে…", 13f, muted).apply { setPadding(0, dp(12), 0, dp(4)) }
+        root.addView(statusText)
+
+        // top actions
+        val topRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val dualBtn = actionButton("Dual App Guide", gold).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply { rightMargin = dp(6) }
+            setOnClickListener { showDualGuide() }
+        }
+        val profileBtn = actionButton("Work Profile", cyan).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply { leftMargin = dp(6) }
+            setOnClickListener { openWorkProfile() }
+        }
+        topRow.addView(dualBtn); topRow.addView(profileBtn)
+        root.addView(topRow)
+
+        val search = EditText(this).apply {
+            hint = "App খুঁজো… (নাম বা package)"
+            setHintTextColor(muted); setTextColor(Color.WHITE); textSize = 15f
+            background = rounded(card, 14, cyan); setPadding(dp(14), dp(10), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50)).apply { topMargin = dp(10) }
+            addTextChangedListener(object : TextWatcher {
+                override fun afterTextChanged(s: Editable?) { filter(s?.toString() ?: "") }
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            })
+        }
+        root.addView(search)
+
+        adapter = AppAdapter()
+        val list = ListView(this).apply {
+            divider = null; dividerHeight = dp(8)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(10) }
+            adapter = this@MainActivity.adapter
+            setOnItemClickListener { _, _, pos, _ -> showAppActions(shownApps[pos]) }
+        }
+        root.addView(list)
+        setContentView(root)
+        loadApps()
+    }
+
+    private fun loadApps() {
+        thread {
+            val pm = packageManager
+            val apps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
+                .filter { (it.flags and ApplicationInfo.FLAG_SYSTEM) == 0 || (it.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0 }
+                .filter { it.packageName != packageName }
+                .map { info ->
+                    val pi = try { pm.getPackageInfo(info.packageName, 0) } catch (e: Exception) { null }
+                    var size = File(info.sourceDir).length()
+                    val splits = info.splitSourceDirs?.size ?: 0
+                    info.splitSourceDirs?.forEach { size += File(it).length() }
+                    AppItem(
+                        pm.getApplicationLabel(info).toString(), info.packageName,
+                        pi?.versionName ?: "?", info, size, splits
+                    )
+                }
+                .sortedBy { it.label.lowercase() }
+            runOnUiThread {
+                allApps = apps; shownApps = apps; adapter.notifyDataSetChanged()
+                val profiles = (getSystemService(Context.USER_SERVICE) as UserManager).userProfiles.size
+                statusText.text = "${apps.size}টা app পাওয়া গেছে • Profile: $profilesটা" +
+                    if (profiles > 1) " (Dual/Work profile আছে ✓)" else ""
+            }
+        }
+    }
+
+    private fun filter(q: String) {
+        shownApps = if (q.isBlank()) allApps else allApps.filter {
+            it.label.contains(q, true) || it.pkg.contains(q, true)
+        }
+        adapter.notifyDataSetChanged()
+    }
+
+    private fun fmtSize(bytes: Long): String = when {
+        bytes >= 1024 * 1024 -> String.format(Locale.US, "%.1f MB", bytes / 1048576.0)
+        bytes >= 1024 -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+        else -> "$bytes B"
+    }
+
+    inner class AppAdapter : BaseAdapter() {
+        override fun getCount() = shownApps.size
+        override fun getItem(pos: Int) = shownApps[pos]
+        override fun getItemId(pos: Int) = pos.toLong()
+        override fun getView(pos: Int, convertView: View?, parent: ViewGroup): View {
+            val app = shownApps[pos]
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                background = rounded(card, 16); setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            val icon = ImageView(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+                val d = iconCache.getOrPut(app.pkg) { packageManager.getApplicationIcon(app.info) }
+                setImageDrawable(d)
+            }
+            val texts = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                addView(tv(app.label, 16f, Color.WHITE, true))
+                addView(tv("${app.pkg} • v${app.version} • ${fmtSize(app.sizeBytes)}" + if (app.splits > 0) " • split×${app.splits}" else "", 12f, muted))
+            }
+            val cloneTag = tv("CLONE", 11f, gold, true).apply {
+                background = rounded(Color.parseColor("#2A2100"), 10, gold)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+            }
+            row.addView(icon); row.addView(texts); row.addView(cloneTag)
+            return row
+        }
+    }
+
+    // ---------- app actions ----------
+    private fun showAppActions(app: AppItem) {
+        val pi = try { packageManager.getPackageInfo(app.pkg, 0) } catch (e: Exception) { null }
+        val installed = pi?.let { SimpleDateFormat("dd MMM yyyy", Locale.US).format(Date(it.firstInstallTime)) } ?: "?"
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(8), dp(18), dp(14))
+            addView(tv(app.label, 20f, Color.WHITE, true))
+            addView(tv("${app.pkg}\nVersion ${app.version} • Size ${fmtSize(app.sizeBytes)}" +
+                (if (app.splits > 0) " • ${app.splits}টা split APK" else "") +
+                "\nInstall: $installed • Target SDK ${app.info.targetSdkVersion}", 13f, muted))
+        }
+        val dialog = AlertDialog.Builder(this).setView(ScrollView(this).apply { addView(content) }).create()
+        fun addBtn(text: String, bg: Int, action: () -> Unit) {
+            content.addView(actionButton(text, bg).apply { setOnClickListener { dialog.dismiss(); action() } })
+        }
+        addBtn("Clone APK বানাও (আলাদা account চলবে)", gold) { confirmClone(app) }
+        addBtn("APK Backup / Extract করো", cyan) { extractApk(app) }
+        addBtn("Clone Shortcut বানাও (home screen)", card, ) { makeShortcut(app) }
+        // fix text color for dark button
+        (content.getChildAt(content.childCount - 1) as Button).setTextColor(Color.WHITE)
+        addBtn("App খোলো", card) {
+            val i = packageManager.getLaunchIntentForPackage(app.pkg)
+            if (i != null) startActivity(i) else toast("এই app খোলা যায় না")
+        }
+        (content.getChildAt(content.childCount - 1) as Button).setTextColor(Color.WHITE)
+        addBtn("App Info (Settings)", card) {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${app.pkg}")))
+        }
+        (content.getChildAt(content.childCount - 1) as Button).setTextColor(Color.WHITE)
+        dialog.show()
+        dialog.window?.setBackgroundDrawable(rounded(navy, 20, cyan))
+    }
+
+    private fun confirmClone(app: AppItem) {
+        val newPkg = app.pkg + ".xeno"
+        val warn = StringBuilder()
+        warn.append("নতুন clone package:\n$newPkg\n\n")
+        warn.append("✓ আলাদা data, আলাদা account login করা যাবে\n")
+        warn.append("✓ আসল app-এর কোনো ক্ষতি হবে না\n\n")
+        warn.append("⚠ সতর্কতা:\n")
+        warn.append("• Banking / payment app clone-এ চলবে না (signature check)\n")
+        warn.append("• DRM, Netflix, game anti-cheat app নাও চলতে পারে\n")
+        warn.append("• Google login / Play Services কিছু app-এ কাজ নাও করতে পারে\n")
+        if (app.splits > 0) warn.append("• এই app-এর ${app.splits}টা split APK আছে — clone install নাও হতে পারে, Dual App/Work Profile ভালো হবে\n")
+        warn.append("\nClone বানাতে একটু সময় লাগবে।")
+        AlertDialog.Builder(this)
+            .setTitle("${app.label} Clone")
+            .setMessage(warn.toString())
+            .setPositiveButton("Clone বানাও") { _, _ -> buildClone(app, newPkg) }
+            .setNegativeButton("বাতিল", null)
+            .show()
+    }
+
+    private fun buildClone(app: AppItem, newPkg: String) {
+        val progressText = tv("শুরু হচ্ছে…", 15f, Color.WHITE)
+        val bar = ProgressBar(this).apply { isIndeterminate = true }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(18), dp(22), dp(18))
+            addView(tv("${app.label} Clone বানানো হচ্ছে", 17f, Color.WHITE, true))
+            addView(bar); addView(progressText)
+        }
+        val dialog = AlertDialog.Builder(this).setView(box).setCancelable(false).create()
+        dialog.show(); dialog.window?.setBackgroundDrawable(rounded(navy, 20, cyan))
+        thread {
+            try {
+                val dir = File(getExternalFilesDir(null), "Clones").apply { mkdirs() }
+                val out = File(dir, "${app.label.replace(Regex("[^A-Za-z0-9]"), "_")}-clone.apk")
+                CloneEngine.makeCloneApk(this, File(app.info.sourceDir), app.pkg, newPkg, out) { msg ->
+                    runOnUiThread { progressText.text = msg }
+                }
+                // also copy to Downloads for keeping
+                copyToDownloads(out, "XenoCloner")
+                runOnUiThread {
+                    dialog.dismiss()
+                    AlertDialog.Builder(this)
+                        .setTitle("Clone তৈরি ✓")
+                        .setMessage("${app.label} 2 clone বানানো হয়েছে (${fmtSize(out.length())})।\nDownloads/XenoCloner-এও রাখা হয়েছে।\n\nএখন install করবে?")
+                        .setPositiveButton("Install করো") { _, _ -> installApk(out) }
+                        .setNegativeButton("পরে", null)
+                        .show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    dialog.dismiss()
+                    AlertDialog.Builder(this)
+                        .setTitle("Clone হয়নি")
+                        .setMessage("এই app-টা clone করা যায়নি: ${e.message}\n\nDual App / Work Profile দিয়ে চেষ্টা করো — ওটা সব app-এ কাজ করে।")
+                        .setPositiveButton("Dual Guide") { _, _ -> showDualGuide() }
+                        .setNegativeButton("ঠিক আছে", null)
+                        .show()
+                }
+            }
+        }
+    }
+
+    private fun installApk(file: File) {
+        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+            toast("আগে XENO App Cloner-কে install permission দাও")
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+            return
+        }
+        val uri = SimpleFileProvider.uriFor(file)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
+    }
+
+    private fun copyToDownloads(file: File, folder: String): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, file.name)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + folder)
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return false
+                contentResolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+                true
+            } else false
+        } catch (e: Exception) { false }
+    }
+
+    private fun extractApk(app: AppItem) {
+        toast("APK backup হচ্ছে…")
+        thread {
+            try {
+                val files = mutableListOf(File(app.info.sourceDir))
+                app.info.splitSourceDirs?.forEach { files.add(File(it)) }
+                var ok = 0
+                val dir = File(getExternalFilesDir(null), "Backups/${app.pkg}").apply { mkdirs() }
+                for ((idx, f) in files.withIndex()) {
+                    val name = if (idx == 0) "${app.label.replace(Regex("[^A-Za-z0-9]"), "_")}-${app.version}.apk"
+                               else "${app.pkg}-split$idx.apk"
+                    val dest = File(dir, name)
+                    f.inputStream().use { input -> dest.outputStream().use { input.copyTo(it) } }
+                    if (copyToDownloads(dest, "XenoCloner/${app.label}")) ok++
+                }
+                runOnUiThread {
+                    AlertDialog.Builder(this)
+                        .setTitle("Backup হয়ে গেছে ✓")
+                        .setMessage("${files.size}টা APK file Downloads/XenoCloner/${app.label} folder-এ রাখা হয়েছে।\n\nShare করে অন্য phone-এও পাঠাতে পারো।")
+                        .setPositiveButton("Share করো") { _, _ ->
+                            val base = File(dir, "${app.label.replace(Regex("[^A-Za-z0-9]"), "_")}-${app.version}.apk")
+                            val share = Intent(Intent.ACTION_SEND).apply {
+                                type = "application/vnd.android.package-archive"
+                                putExtra(Intent.EXTRA_STREAM, SimpleFileProvider.uriFor(base))
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            startActivity(Intent.createChooser(share, "APK share করো"))
+                        }
+                        .setNegativeButton("ঠিক আছে", null)
+                        .show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread { toast("Backup হয়নি: ${e.message}") }
+            }
+        }
+    }
+
+    private fun makeShortcut(app: AppItem) {
+        val launch = packageManager.getLaunchIntentForPackage(app.pkg)
+        if (launch == null) { toast("এই app-এর shortcut হয় না"); return }
+        val sm = getSystemService(ShortcutManager::class.java)
+        if (sm == null || !sm.isRequestPinShortcutSupported) { toast("এই launcher-এ shortcut support নাই"); return }
+        val drawable = packageManager.getApplicationIcon(app.info)
+        val bitmap = if (drawable is BitmapDrawable) drawable.bitmap else {
+            val b = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888)
+            val c = Canvas(b); drawable.setBounds(0, 0, 192, 192); drawable.draw(c); b
+        }
+        val info = ShortcutInfo.Builder(this, "clone_${app.pkg}")
+            .setShortLabel("${app.label} 2")
+            .setLongLabel("${app.label} 2 (XENO Clone Shortcut)")
+            .setIcon(Icon.createWithBitmap(bitmap))
+            .setIntent(launch.apply { action = Intent.ACTION_VIEW })
+            .build()
+        sm.requestPinShortcut(info, null)
+        toast("Shortcut home screen-এ যোগ করো। মনে রেখো: shortcut-এ একই account/data থাকবে — আলাদা account-এর জন্য Clone APK বা Dual App লাগবে।")
+    }
+
+    // ---------- dual app / work profile ----------
+    private fun showDualGuide() {
+        val brand = Build.MANUFACTURER.lowercase()
+        val (name, steps) = when {
+            brand.contains("samsung") -> "Samsung Dual Messenger" to
+                "Settings → Advanced features → Dual Messenger\n→ app বেছে ON করো\n→ home screen-এ দ্বিতীয় icon আসবে, আলাদা account login করো"
+            brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco") -> "Xiaomi Dual Apps" to
+                "Settings → Apps → Dual apps\n→ app বেছে ON করো\n→ দ্বিতীয় icon-এ আলাদা account login করো"
+            brand.contains("oppo") || brand.contains("realme") || brand.contains("oneplus") -> "Clone Apps" to
+                "Settings → Apps → Clone Apps / App Cloner\n→ app বেছে clone করো\n→ দ্বিতীয় icon-এ আলাদা account login করো"
+            brand.contains("vivo") || brand.contains("iqoo") -> "vivo App Clone" to
+                "Settings → Apps → App Clone\n→ app বেছে ON করো\n→ দ্বিতীয় icon-এ আলাদা account login করো"
+            brand.contains("infinix") || brand.contains("tecno") || brand.contains("itel") -> "XClone / Dual App" to
+                "Settings → Special features → XClone (বা Dual App)\n→ app বেছে clone করো\n→ দ্বিতীয় icon-এ আলাদা account login করো"
+            else -> "Dual App" to
+                "Settings-এ গিয়ে search করো: \"dual\", \"clone\" বা \"parallel\"\n→ তোমার phone-এর dual app feature থাকলে app বেছে ON করো"
+        }
+        val msg = "তোমার phone: ${Build.MANUFACTURER} ${Build.MODEL}\n\n$name:\n$steps\n\n" +
+            "এটা phone-এর নিজের feature — সব app-এ কাজ করে, banking app-ও।\n\n" +
+            "Dual feature না থাকলে Work Profile ব্যবহার করো: আলাদা profile-এ একই app আবার install করে দ্বিতীয় account চালানো যায়, data সম্পূর্ণ আলাদা থাকে।"
+        AlertDialog.Builder(this)
+            .setTitle("Dual App Guide")
+            .setMessage(msg)
+            .setPositiveButton("Settings খোলো") { _, _ -> openDualSettings() }
+            .setNeutralButton("Work Profile") { _, _ -> openWorkProfile() }
+            .setNegativeButton("বন্ধ", null)
+            .show()
+    }
+
+    private fun openDualSettings() {
+        val candidates = listOf(
+            ComponentName("com.android.settings", "com.android.settings.Settings\$DualMessengerSettingsActivity"),
+            ComponentName("com.miui.securitycenter", "com.miui.xspace.ui.XSpaceSettingActivity"),
+            ComponentName("com.coloros.dualapps", "com.coloros.dualapps.settings.DualAppsSettingsActivity"),
+            ComponentName("com.transsion.XClone", "com.transsion.XClone.activity.MainActivity"),
+            ComponentName("com.vivo.appclone", "com.vivo.appclone.ui.AppCloneActivity")
+        )
+        for (c in candidates) {
+            try {
+                startActivity(Intent().apply { component = c; addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+                return
+            } catch (e: Exception) { /* try next */ }
+        }
+        startActivity(Intent(Settings.ACTION_SETTINGS))
+        toast("Settings-এ \"dual\" বা \"clone\" search করো")
+    }
+
+    private fun openWorkProfile() {
+        val profiles = (getSystemService(Context.USER_SERVICE) as UserManager).userProfiles.size
+        val msg = if (profiles > 1)
+            "তোমার phone-এ ইতিমধ্যে $profilesটা profile আছে ✓\n\nWork profile-এর Play Store / app drawer থেকে একই app আবার install করলেই দ্বিতীয় copy চলবে, data আলাদা থাকবে।"
+        else
+            "Work Profile হলো phone-এর ভিতরে আলাদা একটা জায়গা। ওখানে একই app আবার install করে দ্বিতীয় account চালানো যায় — data সম্পূর্ণ আলাদা, সব app-এ কাজ করে।\n\nবানানোর উপায়:\nSettings → Accounts / Users → Work profile (বা \"Set up work profile\")\nকিছু phone-এ Google account দিয়ে setup করতে হয়।\n\nসতর্কতা: work profile মুছলে ওই profile-এর app data-ও মুছে যাবে।"
+        AlertDialog.Builder(this)
+            .setTitle("Work Profile")
+            .setMessage(msg)
+            .setPositiveButton("Settings খোলো") { _, _ ->
+                try { startActivity(Intent(Settings.ACTION_SYNC_SETTINGS)) }
+                catch (e: Exception) { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+            }
+            .setNegativeButton("বন্ধ", null)
+            .show()
+    }
+}
