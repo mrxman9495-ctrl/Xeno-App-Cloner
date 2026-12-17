@@ -21,7 +21,7 @@ import javax.security.auth.x500.X500Principal
 object CloneEngine {
 
     // ---------- public API ----------
-    fun makeCloneApk(ctx: Context, srcApk: File, oldPkg: String, newPkg: String, outFile: File, progress: (String) -> Unit) {
+    fun makeCloneApk(ctx: Context, srcApk: File, oldPkg: String, newPkg: String, outFile: File, splitApks: List<File> = emptyList(), progress: (String) -> Unit) {
         progress("APK পড়া হচ্ছে…")
         val zip = ZipFile(srcApk)
         val entries = mutableListOf<ZipEntryData>()
@@ -35,12 +35,44 @@ object CloneEngine {
             var bytes = zip.getInputStream(e).readBytes()
             when (e.name) {
                 "AndroidManifest.xml" -> { progress("Package name বদলানো হচ্ছে…"); bytes = patchManifest(bytes, oldPkg, newPkg) }
-                "resources.arsc" -> { progress("Resources ঠিক করা হচ্ছে…"); bytes = patchArsc(bytes, oldPkg, newPkg) }
+                "resources.arsc" -> { progress("Resources ঠিক করা হচ্ছে…"); bytes = smartReplace(patchArsc(bytes, oldPkg, newPkg), oldPkg, newPkg) }
+                else -> bytes = smartReplace(bytes, oldPkg, newPkg)
             }
             val stored = e.method == java.util.zip.ZipEntry.STORED || e.name.endsWith(".so") || e.name == "resources.arsc"
             entries.add(ZipEntryData(e.name, bytes, stored, e.time))
         }
         zip.close()
+        // Merge useful parts of split APKs (native libs, assets, dex, res) into the clone
+        if (splitApks.isNotEmpty()) {
+            progress("Split APK merge করা হচ্ছে…")
+            val existing = entries.map { it.name }.toMutableSet()
+            var dexCount = entries.count { it.name.matches(Regex("classes\\d*\\.dex")) }
+            for (split in splitApks) {
+                try {
+                    val sz = ZipFile(split)
+                    val se = sz.entries()
+                    while (se.hasMoreElements()) {
+                        val e = se.nextElement()
+                        if (e.isDirectory) continue
+                        val n = e.name
+                        if (n == "AndroidManifest.xml" || n == "resources.arsc") continue
+                        if (n.uppercase().startsWith("META-INF/")) continue
+                        var target = n
+                        if (n.matches(Regex("classes\\d*\\.dex"))) {
+                            dexCount++
+                            target = if (dexCount == 1) "classes.dex" else "classes$dexCount.dex"
+                        } else if (target in existing) continue
+                        if (!(target.startsWith("lib/") || target.startsWith("assets/") ||
+                                target.startsWith("res/") || target.endsWith(".dex"))) continue
+                        val bytes = smartReplace(sz.getInputStream(e).readBytes(), oldPkg, newPkg)
+                        val stored = e.method == java.util.zip.ZipEntry.STORED || target.endsWith(".so")
+                        entries.add(ZipEntryData(target, bytes, stored, e.time))
+                        existing.add(target)
+                    }
+                    sz.close()
+                } catch (ex: Exception) { /* skip unreadable split */ }
+            }
+        }
         progress("Clone APK বানানো হচ্ছে…")
         val unsigned = writeZip(entries)
         progress("Sign করা হচ্ছে…")
@@ -51,6 +83,61 @@ object CloneEngine {
     }
 
     private data class ZipEntryData(val name: String, val data: ByteArray, val stored: Boolean, val time: Long)
+
+
+    /**
+     * Same-length package rename inside raw bytes (dex, .so, assets, arsc).
+     * Replaces oldPkg only where it is a package/authority/permission reference:
+     * followed by end, '.', ':', ';', '/' or '"' with a lowercase next segment.
+     * Class-name strings like com.old.MainActivity (capital segment) are left alone.
+     */
+    fun smartReplace(data: ByteArray, oldPkg: String, newPkg: String): ByteArray {
+        if (oldPkg.length != newPkg.length) return data
+        var result = replaceVariant(data, oldPkg.toByteArray(Charsets.UTF_8), newPkg.toByteArray(Charsets.UTF_8), 1)
+        result = replaceVariant(result, oldPkg.toByteArray(Charsets.UTF_16LE), newPkg.toByteArray(Charsets.UTF_16LE), 2)
+        return result
+    }
+
+    private fun replaceVariant(data: ByteArray, oldB: ByteArray, newB: ByteArray, unit: Int): ByteArray {
+        if (data.size < oldB.size) return data
+        var out: ByteArray? = null
+        var i = 0
+        while (i <= data.size - oldB.size) {
+            var match = true
+            for (j in oldB.indices) if (data[i + j] != oldB[j]) { match = false; break }
+            if (match) {
+                val after = i + oldB.size
+                val nextChar: Char? = if (after + unit - 1 < data.size) {
+                    if (unit == 1) data[after].toInt().toChar()
+                    else (data[after].toInt() and 0xff or ((data[after + 1].toInt() and 0xff) shl 8)).toChar()
+                } else null
+                val afterNext: Char? = if (after + unit * 2 - 1 < data.size) {
+                    if (unit == 1) data[after + 1].toInt().toChar()
+                    else (data[after + 2].toInt() and 0xff or ((data[after + 3].toInt() and 0xff) shl 8)).toChar()
+                } else null
+                val beforeOk = i == 0 || run {
+                    val pc = if (unit == 1) data[i - 1].toInt().toChar()
+                             else if (i >= 2) (data[i - 2].toInt() and 0xff or ((data[i - 1].toInt() and 0xff) shl 8)).toChar() else ' '
+                    !(pc.isLetterOrDigit() || pc == '.' || pc == '_')
+                }
+                val afterOk = when {
+                    nextChar == null -> true
+                    nextChar.code == 0 -> true
+                    nextChar == '.' -> afterNext != null && (afterNext.isLowerCase() || afterNext.isDigit() || afterNext == '_')
+                    nextChar == ':' || nextChar == ';' || nextChar == '/' || nextChar == '"' || nextChar == '\'' -> true
+                    else -> false
+                }
+                if (beforeOk && afterOk) {
+                    if (out == null) out = data.copyOf()
+                    System.arraycopy(newB, 0, out, i, newB.size)
+                    i = after
+                    continue
+                }
+            }
+            i += unit
+        }
+        return out ?: data
+    }
 
     // ---------- zip writer with alignment ----------
     private fun dosTime(ms: Long): Pair<Int, Int> {
@@ -78,7 +165,7 @@ object CloneEngine {
                 while (!def.finished()) { val n = def.deflate(tmp); buf.write(tmp, 0, n) }
                 def.end(); compressed = buf.toByteArray(); method = 8
             }
-            val align = if (e.stored && (e.name.endsWith(".so") || e.name == "resources.arsc")) 4096 else 4
+            val align = if (e.stored && e.name.endsWith(".so")) 16384 else if (e.stored && e.name == "resources.arsc") 4096 else 4
             var extraLen = 0
             if (e.stored) {
                 val offset = out.size() + 30 + nameBytes.size

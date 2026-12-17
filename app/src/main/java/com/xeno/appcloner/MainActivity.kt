@@ -57,6 +57,8 @@ class MainActivity : Activity() {
     data class AppItem(val label: String, val pkg: String, val version: String, val info: ApplicationInfo, val sizeBytes: Long, val splits: Int)
 
     private var allApps: List<AppItem> = emptyList()
+    private var showSystem = false
+    private var lastQuery = ""
     private var shownApps: List<AppItem> = emptyList()
     private lateinit var adapter: AppAdapter
     private lateinit var statusText: TextView
@@ -116,6 +118,24 @@ class MainActivity : Activity() {
         }
         topRow.addView(dualBtn); topRow.addView(profileBtn)
         root.addView(topRow)
+        val infoRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val infoBtn = actionButton("কোন app clone হবে / হবে না?", card).apply {
+            setTextColor(gold)
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(6) }
+            setOnClickListener { showCloneInfo() }
+        }
+        val sysBtn = actionButton("System app দেখাও", card).apply {
+            setTextColor(cyan)
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { leftMargin = dp(6) }
+            setOnClickListener {
+                showSystem = !showSystem
+                text = if (showSystem) "System app লুকাও" else "System app দেখাও"
+                statusText.text = "App list লোড হচ্ছে…"
+                loadApps()
+            }
+        }
+        infoRow.addView(infoBtn); infoRow.addView(sysBtn)
+        root.addView(infoRow)
 
         val search = EditText(this).apply {
             hint = "App খুঁজো… (নাম বা package)"
@@ -146,7 +166,7 @@ class MainActivity : Activity() {
         thread {
             val pm = packageManager
             val apps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
-                .filter { (it.flags and ApplicationInfo.FLAG_SYSTEM) == 0 || (it.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0 }
+                .filter { showSystem || (it.flags and ApplicationInfo.FLAG_SYSTEM) == 0 || (it.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0 }
                 .filter { it.packageName != packageName }
                 .map { info ->
                     val pi = try { pm.getPackageInfo(info.packageName, 0) } catch (e: Exception) { null }
@@ -160,7 +180,7 @@ class MainActivity : Activity() {
                 }
                 .sortedBy { it.label.lowercase() }
             runOnUiThread {
-                allApps = apps; shownApps = apps; adapter.notifyDataSetChanged()
+                allApps = apps; filter(lastQuery)
                 val profiles = (getSystemService(Context.USER_SERVICE) as UserManager).userProfiles.size
                 statusText.text = "${apps.size}টা app পাওয়া গেছে • Profile: ${profiles}টা" +
                     if (profiles > 1) " (Dual/Work profile আছে ✓)" else ""
@@ -169,6 +189,7 @@ class MainActivity : Activity() {
     }
 
     private fun filter(q: String) {
+        lastQuery = q
         shownApps = if (q.isBlank()) allApps else allApps.filter {
             it.label.contains(q, true) || it.pkg.contains(q, true)
         }
@@ -244,17 +265,72 @@ class MainActivity : Activity() {
         dialog.window?.setBackgroundDrawable(rounded(navy, 20, cyan))
     }
 
+    private fun clonePackageName(oldPkg: String): String {
+        // Same length as original: lets us rename package references inside
+        // dex/native/assets too, so far more apps actually run as clones.
+        val chars = oldPkg.toCharArray()
+        var i = chars.size - 1
+        while (i >= 0 && !chars[i].isLetter()) i--
+        if (i < 0) return oldPkg + "x"
+        val orig = chars[i]
+        for (c in listOf('x', 'y', 'z', 'q', 'w')) {
+            if (c == orig) continue
+            chars[i] = c
+            val candidate = String(chars)
+            val exists = try { packageManager.getPackageInfo(candidate, 0); true } catch (e: Exception) { false }
+            if (!exists) return candidate
+        }
+        return oldPkg + "x"
+    }
+
+    private fun knownProblem(app: AppItem): String? {
+        val p = app.pkg.lowercase(); val l = app.label.lowercase()
+        return when {
+            p.contains("bkash") || p.contains("nagad") || p.contains("rocket") ||
+            p.contains("bank") || l.contains("bank") || p.contains("paytm") || p.contains("phonepe") ->
+                "এটা banking/payment app — clone চলবে না বললেই চলে (signature check)। Dual App / Work Profile ব্যবহার করো।"
+            p == "com.netflix.mediaclient" || p.contains("primevideo") || p.contains("hotstar") ->
+                "DRM video app — clone-এ video চলবে না।"
+            p.contains("freefire") || p.contains("tencent.ig") || p.contains("pubg") || p.contains("codm") ->
+                "Anti-cheat game — clone-এ login/ban ঝুঁকি আছে। Clone না করাই ভালো।"
+            p.startsWith("com.google.android.") || p == "com.android.vending" ->
+                "Google-এর নিজের app — clone চলবে না।"
+            p == "com.whatsapp" || p == "com.whatsapp.w4b" ->
+                "WhatsApp clone অনেক সময় চলে, কিন্তু registration-এ আটকাতে পারে। Samsung Dual Messenger-এ WhatsApp সবচেয়ে ভালো চলে।"
+            else -> null
+        }
+    }
+
+    private fun showCloneInfo() {
+        val msg = "✓ Clone সাধারণত চলে:\n" +
+            "• Facebook, Messenger, Instagram, Telegram, IMO (login আবার করতে হবে)\n" +
+            "• বেশিরভাগ সাধারণ app, shopping, news, tools\n" +
+            "• অনেক offline game\n\n" +
+            "⚠ চলতেও পারে, নাও পারে:\n" +
+            "• WhatsApp (registration আটকাতে পারে)\n" +
+            "• Google login লাগে এমন app\n" +
+            "• Split APK-ওয়ালা বড় app (merge করে দেওয়া হয়, তবু কিছু ভাঙতে পারে)\n\n" +
+            "✗ Clone চলবে না:\n" +
+            "• Banking / bKash / Nagad / payment app\n" +
+            "• Netflix / Prime Video (DRM)\n" +
+            "• Free Fire / PUBG (anti-cheat, ban ঝুঁকি)\n" +
+            "• Google-এর নিজের app, Play Store\n\n" +
+            "Clone না চললে Dual App / Work Profile-এ সব app-ই চলে — ওটাই সবচেয়ে নিরাপদ উপায়।\n\n" +
+            "তোমার Galaxy A07-তে Samsung Dual Messenger আছে: Settings → Advanced features → Dual Messenger।"
+        AlertDialog.Builder(this).setTitle("কোন app clone হবে?").setMessage(msg)
+            .setPositiveButton("Dual Guide") { _, _ -> showDualGuide() }
+            .setNegativeButton("বন্ধ", null).show()
+    }
+
     private fun confirmClone(app: AppItem) {
-        val newPkg = app.pkg + ".xeno"
+        val newPkg = clonePackageName(app.pkg)
         val warn = StringBuilder()
-        warn.append("নতুন clone package:\n$newPkg\n\n")
+        knownProblem(app)?.let { warn.append("⚠ $it\n\n") }
+        warn.append("Clone package: $newPkg\n\n")
         warn.append("✓ আলাদা data, আলাদা account login করা যাবে\n")
-        warn.append("✓ আসল app-এর কোনো ক্ষতি হবে না\n\n")
-        warn.append("⚠ সতর্কতা:\n")
-        warn.append("• Banking / payment app clone-এ চলবে না (signature check)\n")
-        warn.append("• DRM, Netflix, game anti-cheat app নাও চলতে পারে\n")
-        warn.append("• Google login / Play Services কিছু app-এ কাজ নাও করতে পারে\n")
-        if (app.splits > 0) warn.append("• এই app-এর ${app.splits}টা split APK আছে — clone install নাও হতে পারে, Dual App/Work Profile ভালো হবে\n")
+        warn.append("✓ আসল app-এর কোনো ক্ষতি হবে না\n")
+        if (app.splits > 0) warn.append("✓ ${app.splits}টা split APK merge করে দেওয়া হবে\n")
+        warn.append("\n⚠ Banking/payment, DRM (Netflix), anti-cheat game (Free Fire/PUBG) clone-এ চলবে না। Google login কিছু app-এ কাজ নাও করতে পারে।\n")
         warn.append("\nClone বানাতে একটু সময় লাগবে।")
         AlertDialog.Builder(this)
             .setTitle("${app.label} Clone")
@@ -278,7 +354,8 @@ class MainActivity : Activity() {
             try {
                 val dir = File(getExternalFilesDir(null), "Clones").apply { mkdirs() }
                 val out = File(dir, "${app.label.replace(Regex("[^A-Za-z0-9]"), "_")}-clone.apk")
-                CloneEngine.makeCloneApk(this, File(app.info.sourceDir), app.pkg, newPkg, out) { msg ->
+                CloneEngine.makeCloneApk(this, File(app.info.sourceDir), app.pkg, newPkg, out,
+                    app.info.splitSourceDirs?.map { File(it) } ?: emptyList()) { msg ->
                     runOnUiThread { progressText.text = msg }
                 }
                 // also copy to Downloads for keeping

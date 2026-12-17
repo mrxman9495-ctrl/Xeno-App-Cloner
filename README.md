@@ -29,3 +29,13 @@ By XENO Technology. Separate logo: gold + cyan overlapping app squares with X.
 - QUERY_ALL_PACKAGES used to list apps (sideload app, not Play Store).
 
 Package: com.xeno.appcloner, minSdk 26, targetSdk 34, versionCode 1 / 1.0
+
+## v1.0 update (max clone support)
+- Same-length clone package name (e.g. com.whatsapp -> com.whatsapx) so
+  package references inside dex/native/assets can be renamed in place;
+  class-name strings left untouched. Far more apps run as clones.
+- Split APKs merged into clone: native libs (16KB aligned), assets, dex, res.
+- Known-problem detection (banking/payment, DRM, anti-cheat, Google apps,
+  WhatsApp note) + in-app "which apps clone / won't" guide (Bangla).
+- System-app toggle. Target device Galaxy A07 (SM-A075F, Android 17,
+  One UI): Samsung Dual Messenger guide, targetSdk 34 installs fine.
