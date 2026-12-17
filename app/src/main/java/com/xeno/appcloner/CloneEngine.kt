@@ -252,10 +252,34 @@ object CloneEngine {
                              else if (i >= 2) (data[i - 2].toInt() and 0xff or ((data[i - 1].toInt() and 0xff) shl 8)).toChar() else ' '
                     !(pc.isLetterOrDigit() || pc == '.' || pc == '_')
                 }
+                // Permission constants look like com.pkg.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION:
+                // an ALL_CAPS segment after the package. That must be renamed too,
+                // otherwise the clone redeclares the original app's permission and
+                // install fails with INSTALL_FAILED_DUPLICATE_PERMISSION.
+                // Class names are CamelCase, so an all-caps segment that ends at a
+                // terminator (not a lowercase letter) is a permission, not a class.
+                fun charAt(p: Int): Char? = if (p + unit - 1 < data.size) {
+                    if (unit == 1) data[p].toInt().toChar()
+                    else (data[p].toInt() and 0xff or ((data[p + 1].toInt() and 0xff) shl 8)).toChar()
+                } else null
+                val permissionSegment = if (nextChar == '.') {
+                    var p = after + unit; var segLen = 0; var hasLetter = false
+                    while (true) {
+                        val c = charAt(p) ?: break
+                        if (c in 'A'..'Z' || c in '0'..'9' || c == '_') {
+                            if (c in 'A'..'Z') hasLetter = true
+                            segLen++; p += unit
+                        } else break
+                    }
+                    val terminator = charAt(p)
+                    segLen >= 2 && hasLetter &&
+                        (terminator == null || terminator.code == 0 ||
+                            !(terminator.isLetterOrDigit() || terminator == '_' || terminator == '.'))
+                } else false
                 val afterOk = when {
                     nextChar == null -> true
                     nextChar.code == 0 -> true
-                    nextChar == '.' -> afterNext != null && (afterNext.isLowerCase() || afterNext.isDigit() || afterNext == '_')
+                    nextChar == '.' -> afterNext != null && (afterNext.isLowerCase() || afterNext.isDigit() || afterNext == '_') || permissionSegment
                     nextChar == ':' || nextChar == ';' || nextChar == '/' || nextChar == '"' || nextChar == '\'' -> true
                     else -> false
                 }
@@ -646,12 +670,29 @@ object CloneEngine {
                     // meta-data, queries, process, affinity) moves to the clone.
                     val classNameAttr = attr == "name" && elem in setOf(
                         "activity", "activity-alias", "service", "receiver", "provider", "application", "instrumentation")
+                    // Custom permissions MUST move to the clone package. Their names
+                    // end in an ALL_CAPS segment (e.g.
+                    // com.facebook.aura.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION),
+                    // which the class-name guard below used to skip, causing
+                    // INSTALL_FAILED_DUPLICATE_PERMISSION on install.
+                    val permissionElem = elem in setOf(
+                        "permission", "permission-group", "permission-tree",
+                        "uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m")
+                    val permissionAttr = attr in setOf(
+                        "permission", "readPermission", "writePermission", "permissionGroup")
+                    var mutatePool = false
                     when {
-                        elem == "manifest" && attr == "package" -> newValue = newPkg
+                        permissionElem && attr == "name" && value.contains(oldPkg) -> {
+                            newValue = value.replace(oldPkg, newPkg); mutatePool = true
+                        }
+                        permissionAttr && value.contains(oldPkg) -> {
+                            newValue = value.replace(oldPkg, newPkg); mutatePool = true
+                        }
+                        elem == "manifest" && attr == "package" -> { newValue = newPkg; mutatePool = true }
                         // Strip split requirements: splits are merged into one APK,
                         // otherwise install fails with "missing split".
                         stripSplit && attr in setOf("isSplitRequired", "requiredSplitTypes", "splitTypes") -> newValue = ""
-                        attr == "sharedUserId" -> newValue = newPkg
+                        attr == "sharedUserId" -> { newValue = newPkg; mutatePool = true }
                         elem == "application" && attr == "label" && !value.startsWith("@") && value.isNotEmpty() ->
                             newValue = "$value 2"
                         !classNameAttr && attr !in setOf("parentActivityName", "targetActivity") &&
@@ -662,20 +703,50 @@ object CloneEngine {
                             val idx = value.indexOf(oldPkg)
                             val after = value.getOrNull(idx + oldPkg.length)
                             val afterNext = value.getOrNull(idx + oldPkg.length + 1)
-                            val okRef = after == null || after in ":;/\"' " ||
+                            // ALL_CAPS segment after the package = permission constant
+                            val seg = if (after == '.') value.substring(idx + oldPkg.length + 1)
+                                .takeWhile { it in 'A'..'Z' || it in '0'..'9' || it == '_' } else ""
+                            val segEnd = value.getOrNull(idx + oldPkg.length + 1 + seg.length)
+                            val permissionRef = seg.length >= 2 && seg.any { it in 'A'..'Z' } &&
+                                (segEnd == null || !(segEnd.isLetterOrDigit() || segEnd == '_' || segEnd == '.'))
+                            val okRef = after == null || after in ":;/\"' " || permissionRef ||
                                 (after == '.' && afterNext != null && (afterNext.isLowerCase() || afterNext.isDigit() || afterNext == '_'))
                             if (okRef) newValue = replaced
                         }
                     }
                     if (newValue != null && newValue != value) {
-                        val idx = addString(newValue)
-                        patches.add((aPos + 8) to idx)          // rawValue
-                        val dataType = data[aPos + 15].toInt() and 0xff
-                        if (dataType == 0x03) patches.add((aPos + 16) to idx) // typed string value
+                        if (mutatePool) {
+                            // Rewrite the pool entry itself so every reference
+                            // (declaration + uses-permission + receiver permission)
+                            // moves together and no original permission string
+                            // remains anywhere in the manifest.
+                            sp.strings[rawIdx] = newValue
+                        } else {
+                            val idx = addString(newValue)
+                            patches.add((aPos + 8) to idx)          // rawValue
+                            val dataType = data[aPos + 15].toInt() and 0xff
+                            if (dataType == 0x03) patches.add((aPos + 16) to idx) // typed string value
+                        }
                     }
                 }
             }
             pos += size
+        }
+        // Final sweep: no original-package permission/package string may remain
+        // in the manifest pool, wherever it was referenced (meta-data included).
+        // Class-name strings (CamelCase segment) intentionally stay, because the
+        // clone's classes still live under the original package name.
+        for (i in sp.strings.indices) {
+            val s = sp.strings[i]
+            if (s == oldPkg) { sp.strings[i] = newPkg; continue }
+            if (!s.startsWith("$oldPkg.")) continue
+            val rest = s.substring(oldPkg.length + 1)
+            val seg = rest.takeWhile { it in 'A'..'Z' || it in '0'..'9' || it == '_' }
+            val segEnd = rest.getOrNull(seg.length)
+            val isPermission = (seg.length >= 2 && seg.any { it in 'A'..'Z' } &&
+                (segEnd == null || !(segEnd.isLetterOrDigit() || segEnd == '_' || segEnd == '.'))) ||
+                rest.startsWith("permission.") || rest.startsWith("permissions.")
+            if (isPermission) sp.strings[i] = s.replace(oldPkg, newPkg)
         }
         val newPool = buildStringPool(sp)
         val out = ByteArrayOutputStream()
