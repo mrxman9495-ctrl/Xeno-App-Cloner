@@ -162,7 +162,7 @@ class MainActivity : Activity() {
             runOnUiThread {
                 allApps = apps; shownApps = apps; adapter.notifyDataSetChanged()
                 val profiles = (getSystemService(Context.USER_SERVICE) as UserManager).userProfiles.size
-                statusText.text = "${apps.size}টা app পাওয়া গেছে • Profile: $profilesটা" +
+                statusText.text = "${apps.size}টা app পাওয়া গেছে • Profile: ${profiles}টা" +
                     if (profiles > 1) " (Dual/Work profile আছে ✓)" else ""
             }
         }
@@ -442,7 +442,7 @@ class MainActivity : Activity() {
     private fun openWorkProfile() {
         val profiles = (getSystemService(Context.USER_SERVICE) as UserManager).userProfiles.size
         val msg = if (profiles > 1)
-            "তোমার phone-এ ইতিমধ্যে $profilesটা profile আছে ✓\n\nWork profile-এর Play Store / app drawer থেকে একই app আবার install করলেই দ্বিতীয় copy চলবে, data আলাদা থাকবে।"
+            "তোমার phone-এ ইতিমধ্যে ${profiles}টা profile আছে ✓\n\nWork profile-এর Play Store / app drawer থেকে একই app আবার install করলেই দ্বিতীয় copy চলবে, data আলাদা থাকবে।"
         else
             "Work Profile হলো phone-এর ভিতরে আলাদা একটা জায়গা। ওখানে একই app আবার install করে দ্বিতীয় account চালানো যায় — data সম্পূর্ণ আলাদা, সব app-এ কাজ করে।\n\nবানানোর উপায়:\nSettings → Accounts / Users → Work profile (বা \"Set up work profile\")\nকিছু phone-এ Google account দিয়ে setup করতে হয়।\n\nসতর্কতা: work profile মুছলে ওই profile-এর app data-ও মুছে যাবে।"
         AlertDialog.Builder(this)
